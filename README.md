@@ -6,6 +6,18 @@ Let any AI agent (Claude, Gemini, GPT, Cursor, Antigravity, etc.) connect direct
 
 ---
 
+## Compatibility & Requirements / 版本与环境要求
+
+| Component / 组件 | Tested / Required Version | Notes / 说明 |
+|---|---|---|
+| **WorldBox** | **v0.51.2** (Build `719`, `0.51.x`) | Unity `2022.3.60f1` (64-bit Mono). Uses reflection for resilience across minor patches. |
+| **Mod Loader** | **BepInEx 5.4.23.2 (win_x64)** | Requires `HideManagerGameObject = true` in `BepInEx.cfg` (auto-configured by `install.ps1`). |
+| **OS** | Windows 10 / 11 (64-bit) | — |
+| **Client (CLI / MCP)** | **Python 3.8+** | Zero external dependencies (standard library only). |
+| **Building from source** | Built-in Windows `.NET Framework 4.x csc.exe` | No `.NET SDK` installation required. |
+
+---
+
 ## Architecture
 
 ```
