@@ -1,0 +1,19 @@
+# Build outputs & local references (never commit game DLLs or BepInEx binaries!)
+build/
+refs/
+bepinex_stage/
+*.dll
+*.pdb
+*.exe
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
