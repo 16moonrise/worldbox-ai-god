@@ -16,7 +16,7 @@ using UnityEngine;
 
 namespace WorldBoxAIBridge
 {
-    [BepInPlugin("com.worldboxaigod.bridge", "WorldBox AI God Bridge", "2.3.0")]
+    [BepInPlugin("com.worldboxaigod.bridge", "WorldBox AI God Bridge", "2.4.0")]
     public class BridgePlugin : BaseUnityPlugin
     {
         private ConfigEntry<int> _cfgPort;
@@ -102,6 +102,11 @@ namespace WorldBoxAIBridge
         private Type _tDBGetter;
         private Type _tWorldLogMsgExt;
         private Type _tUnitProfession;
+        private Type _tMapAction;
+        private Type _tTileLibrary;
+
+        // v2.4 tile_* terrain painting: cached TileType assets resolved from AssetManager.tiles.
+        private readonly Dictionary<string, object> _tileTypeCache = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
         private class WorkItem
         {
@@ -117,7 +122,7 @@ namespace WorldBoxAIBridge
             _cfgRunInBackground = Config.Bind("General", "RunInBackground", true, "Keep WorldBox simulating when the window is unfocused.");
             _listenPrefix = "http://127.0.0.1:" + _cfgPort.Value + "/";
 
-            Logger.LogInfo("[WorldBoxAIBridge] Initializing v2.3.0...");
+            Logger.LogInfo("[WorldBoxAIBridge] Initializing v2.4.0...");
             DontDestroyOnLoad(this.gameObject);
             this.gameObject.hideFlags = HideFlags.HideAndDontSave;
             if (_cfgRunInBackground.Value)
@@ -145,6 +150,8 @@ namespace WorldBoxAIBridge
             _tDBGetter = Type.GetType("db.DBGetter, Assembly-CSharp");
             _tWorldLogMsgExt = Type.GetType("WorldLogMessageExtensions, Assembly-CSharp");
             _tUnitProfession = Type.GetType("UnitProfession, Assembly-CSharp");
+            _tMapAction = Type.GetType("MapAction, Assembly-CSharp");
+            _tTileLibrary = Type.GetType("TileLibrary, Assembly-CSharp");
 
             if (_tMapBox != null)
                 Logger.LogInfo("[WorldBoxAIBridge] Resolved Assembly-CSharp types OK.");
@@ -609,7 +616,7 @@ namespace WorldBoxAIBridge
             }
             return new JObject(
                 new JProperty("ok", true),
-                new JProperty("bridge_version", "2.3.0"),
+                new JProperty("bridge_version", "2.4.0"),
                 new JProperty("game", "WorldBox"),
                 new JProperty("version", SafeStr(GetPropOrField(_tConfig, null, "versionCodeText"))),
                 new JProperty("world_loaded", loaded),
@@ -648,7 +655,8 @@ namespace WorldBoxAIBridge
                         new JProperty("species", SafeStr(Call(k, "getSpecies"))),
                         new JProperty("population", SafeInt(Call(k, "getPopulationPeople"))),
                         new JProperty("warriors", SafeInt(Call(k, "countTotalWarriors"))),
-                        new JProperty("motto", SafeStr(Call(k, "getMotto")))
+                        new JProperty("motto", SafeStr(Call(k, "getMotto"))),
+                        new JProperty("civilized", IsCivilizedKingdom(k))
                     );
 
                     var king = GetMember(k, "king");
@@ -1340,6 +1348,95 @@ namespace WorldBoxAIBridge
             throw new Exception("Power has no direct click_action or drop_id: " + powerId);
         }
 
+        // v2.4: single-object powers should not be stamped across a whole brush disk.
+        private static readonly HashSet<string> SingleTargetPowerIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "clouds", "cloud", "rain", "acid_rain", "lightning", "meteor", "meteorite",
+            "nuke", "atomic_bomb", "tornado", "ufo", "dragon", "crabzilla", "demon",
+            "cold_one", "necromancer", "grey_goo"
+        };
+
+        private static bool IsSingleTargetPower(string powerId)
+        {
+            if (string.IsNullOrEmpty(powerId)) return false;
+            if (SingleTargetPowerIds.Contains(powerId)) return true;
+            return powerId.StartsWith("spawn_", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Verified against Assembly-CSharp.dll:
+        //   MapAction.terraformMain(WorldTile pTile, TileType pType, bool pSkipTerraform)
+        // TileLibrary exposes the concrete TileType assets (mountains, hills, soil_low,
+        // soil_high, deep_ocean, shallow_waters, sand, lava0..lava3).
+        private static string MapPowerIdToTileTypeId(string powerId)
+        {
+            if (string.IsNullOrEmpty(powerId)) return "";
+            string raw = powerId.Substring("tile_".Length).ToLowerInvariant();
+            if (raw == "soil") return "soil_low";
+            if (raw == "high_soil" || raw == "soil_high") return "soil_high";
+            if (raw == "ocean") return "deep_ocean";
+            if (raw == "water" || raw == "shallow_water") return "shallow_waters";
+            if (raw == "mountain") return "mountains";
+            if (raw == "hill") return "hills";
+            return raw;
+        }
+
+        private static object TryGetLibraryAsset(object lib, string id)
+        {
+            if (lib == null || string.IsNullOrEmpty(id)) return null;
+            try { return Call(lib, "get", id); }
+            catch { return null; }
+        }
+
+        private object ResolveTileType(string tileTypeId)
+        {
+            if (string.IsNullOrEmpty(tileTypeId)) return null;
+            object cached;
+            if (_tileTypeCache.TryGetValue(tileTypeId, out cached) && cached != null) return cached;
+
+            object result = null;
+            object tileLib = GetPropOrField(_tAssetManager, null, "tiles");
+            if (tileLib != null)
+            {
+                result = TryGetLibraryAsset(tileLib, tileTypeId);
+                // "lava" is the conceptual power name; the actual assets are lava0..lava3.
+                if (result == null && tileTypeId == "lava") result = TryGetLibraryAsset(tileLib, "lava0");
+                if (result == null && tileTypeId == "soil") result = TryGetLibraryAsset(tileLib, "soil_low");
+            }
+
+            if (result == null && _tTileLibrary != null)
+            {
+                result = GetStaticTileType(tileTypeId);
+                if (result == null && tileTypeId == "lava") result = GetStaticTileType("lava0");
+            }
+
+            if (result != null) _tileTypeCache[tileTypeId] = result;
+            return result;
+        }
+
+        private object GetStaticTileType(string id)
+        {
+            if (_tTileLibrary == null) return null;
+            var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.FlattenHierarchy;
+            try
+            {
+                var f = _tTileLibrary.GetField(id, flags);
+                if (f != null) return f.GetValue(null);
+                var p = _tTileLibrary.GetProperty(id, flags);
+                if (p != null) return p.GetValue(null, null);
+            }
+            catch { }
+            return null;
+        }
+
+        private bool TryTerraformTile(object tile, string tileTypeId)
+        {
+            if (tile == null || _tMapAction == null) return false;
+            object tileType = ResolveTileType(tileTypeId);
+            if (tileType == null) return false;
+            CallStatic(_tMapAction, "terraformMain", tile, tileType, false);
+            return true;
+        }
+
         private JToken HandlePower(JObject body)
         {
             var world = GetWorld();
@@ -1348,15 +1445,46 @@ namespace WorldBoxAIBridge
             string powerId = body["power"] != null ? body["power"].Value<string>() : "";
             int x = body["x"] != null ? body["x"].Value<int>() : SafeInt(GetPropOrField(_tMapBox, null, "width")) / 2;
             int y = body["y"] != null ? body["y"].Value<int>() : SafeInt(GetPropOrField(_tMapBox, null, "height")) / 2;
-            int radius = body["radius"] != null ? Math.Max(0, Math.Min(30, body["radius"].Value<int>())) : 0;
-            if (radius == 0 && body["brush"] != null)
+            bool radiusProvided = body["radius"] != null;
+            int radius;
+            if (radiusProvided)
             {
-                string brushStr = body["brush"].Value<string>() ?? "";
-                int idx = brushStr.LastIndexOf('_');
-                int parsed;
-                if (idx >= 0 && int.TryParse(brushStr.Substring(idx + 1), out parsed))
+                radius = Math.Max(0, Math.Min(15, body["radius"].Value<int>()));
+            }
+            else
+            {
+                // v2.4: terrain/resource/drop powers paint a disk by default. Single-object
+                // spawns (clouds, meteorites, bosses, ...) keep the radius-0 behavior.
+                radius = IsSingleTargetPower(powerId) ? 0 : 3;
+                if (body["brush"] != null)
                 {
-                    radius = Math.Max(0, Math.Min(30, parsed));
+                    string brushStr = body["brush"].Value<string>() ?? "";
+                    int idx = brushStr.LastIndexOf('_');
+                    int parsed;
+                    if (idx >= 0 && int.TryParse(brushStr.Substring(idx + 1), out parsed))
+                    {
+                        radius = Math.Max(0, Math.Min(15, parsed));
+                    }
+                }
+            }
+
+            string tileTypeId = "";
+            if (powerId.StartsWith("tile_", StringComparison.OrdinalIgnoreCase))
+            {
+                tileTypeId = MapPowerIdToTileTypeId(powerId);
+                if (string.IsNullOrEmpty(tileTypeId) || ResolveTileType(tileTypeId) == null)
+                {
+                    return new JObject(
+                        new JProperty("ok", false),
+                        new JProperty("error", "Unknown tile type for power: " + powerId)
+                    );
+                }
+                if (_tMapAction == null)
+                {
+                    return new JObject(
+                        new JProperty("ok", false),
+                        new JProperty("error", "MapAction not resolved; cannot terraform tiles")
+                    );
                 }
             }
 
@@ -1366,8 +1494,15 @@ namespace WorldBoxAIBridge
                 var tile = GetTile(world, x, y);
                 if (tile != null)
                 {
-                    InvokePowerById(world, powerId, tile);
-                    affected = 1;
+                    if (tileTypeId.Length > 0)
+                    {
+                        if (TryTerraformTile(tile, tileTypeId)) affected = 1;
+                    }
+                    else
+                    {
+                        InvokePowerById(world, powerId, tile);
+                        affected = 1;
+                    }
                 }
             }
             else
@@ -1379,7 +1514,12 @@ namespace WorldBoxAIBridge
                     {
                         if (dx * dx + dy * dy > r2) continue;
                         var t = GetTile(world, x + dx, y + dy);
-                        if (t != null)
+                        if (t == null) continue;
+                        if (tileTypeId.Length > 0)
+                        {
+                            if (TryTerraformTile(t, tileTypeId)) affected++;
+                        }
+                        else
                         {
                             InvokePowerById(world, powerId, t);
                             affected++;
@@ -1388,7 +1528,7 @@ namespace WorldBoxAIBridge
                 }
             }
 
-            return new JObject(
+            var result = new JObject(
                 new JProperty("ok", true),
                 new JProperty("power", powerId),
                 new JProperty("x", x),
@@ -1396,6 +1536,8 @@ namespace WorldBoxAIBridge
                 new JProperty("radius", radius),
                 new JProperty("affected_tiles", affected)
             );
+            if (tileTypeId.Length > 0) result["tile_type"] = tileTypeId;
+            return result;
         }
 
         private JToken HandleCloseUI()
@@ -2122,25 +2264,75 @@ namespace WorldBoxAIBridge
             int x = body["x"] != null ? body["x"].Value<int>() : -1;
             int y = body["y"] != null ? body["y"].Value<int>() : -1;
 
-            // Find random land tile if x/y not specified
+            // Find a fair random land tile if x/y not specified.
             if (x < 0 || y < 0)
             {
-                for (int tries = 0; tries < 60; tries++)
+                // v2.4 fair relic spawning: keep relics away from every living city so
+                // they do not repeatedly appear in one kingdom's backyard.
+                var cityX = new List<int>();
+                var cityY = new List<int>();
+                var citiesObj = GetMember(world, "cities") as IEnumerable;
+                if (citiesObj != null)
                 {
-                    int rx = _rng.Next(20, Math.Max(21, w - 20));
-                    int ry = _rng.Next(20, Math.Max(21, h - 20));
-                    var tile = GetTile(world, rx, ry);
-                    if (tile != null)
+                    foreach (var c in citiesObj)
                     {
-                        var tt = GetMember(tile, "Type");
-                        bool isLiquid = tt != null && SafeBool(GetMember(tt, "liquid"));
-                        if (!isLiquid)
-                        {
-                            x = rx;
-                            y = ry;
-                            break;
-                        }
+                        if (c == null) continue;
+                        var ct = Call(c, "getTile", false);
+                        if (ct == null) continue;
+                        cityX.Add(SafeInt(GetMember(ct, "x")));
+                        cityY.Add(SafeInt(GetMember(ct, "y")));
                     }
+                }
+
+                int bestX = -1;
+                int bestY = -1;
+                long bestDistSq = -1L;
+                int margin = Math.Min(20, Math.Min(w, h) / 4);
+                if (margin < 0) margin = 0;
+                int maxXExclusive = Math.Max(margin + 1, w - margin);
+                int maxYExclusive = Math.Max(margin + 1, h - margin);
+
+                for (int tries = 0; tries < 80; tries++)
+                {
+                    int rx = _rng.Next(margin, maxXExclusive);
+                    int ry = _rng.Next(margin, maxYExclusive);
+                    var tile = GetTile(world, rx, ry);
+                    if (!IsLandTile(tile)) continue;
+
+                    long minDistSq = long.MaxValue;
+                    for (int i = 0; i < cityX.Count; i++)
+                    {
+                        long dx = (long)rx - cityX[i];
+                        long dy = (long)ry - cityY[i];
+                        long d = dx * dx + dy * dy;
+                        if (d < minDistSq) minDistSq = d;
+                    }
+
+                    if (minDistSq > bestDistSq)
+                    {
+                        bestDistSq = minDistSq;
+                        bestX = rx;
+                        bestY = ry;
+                    }
+
+                    // Prefer at least 35 tiles (Euclidean) from the closest city.
+                    if (cityX.Count == 0 || minDistSq >= 35L * 35L)
+                    {
+                        bestX = rx;
+                        bestY = ry;
+                        break;
+                    }
+                }
+
+                if (bestX >= 0 && bestY >= 0)
+                {
+                    x = bestX;
+                    y = bestY;
+                }
+                else
+                {
+                    x = w / 2;
+                    y = h / 2;
                 }
             }
             if (x < 0 || y < 0) { x = w / 2; y = h / 2; }
