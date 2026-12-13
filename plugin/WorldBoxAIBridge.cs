@@ -16,7 +16,7 @@ using UnityEngine;
 
 namespace WorldBoxAIBridge
 {
-    [BepInPlugin("com.worldboxaigod.bridge", "WorldBox AI God Bridge", "1.1.0")]
+    [BepInPlugin("com.worldboxaigod.bridge", "WorldBox AI God Bridge", "2.3.0")]
     public class BridgePlugin : BaseUnityPlugin
     {
         private ConfigEntry<int> _cfgPort;
@@ -27,6 +27,67 @@ namespace WorldBoxAIBridge
         private Thread _listenerThread;
         private volatile bool _running;
         private readonly ConcurrentQueue<WorkItem> _mainThreadQueue = new ConcurrentQueue<WorkItem>();
+
+        // ==================== v2.0 Systems State ====================
+        private class SquadOrder
+        {
+            public string Squad = "main";
+            public float Ratio = 1.0f;
+            public string Action = "attack";
+            public int X;
+            public int Y;
+        }
+
+        private class KingdomPolicy
+        {
+            public string Kingdom;
+            public string Policy = "DEVELOP";
+            public string TargetKingdom = "";
+            public int TargetX;
+            public int TargetY;
+            public List<SquadOrder> Squads = new List<SquadOrder>();
+
+            // v2.3 Programmable Country Doctrine.
+            public float ConscriptRatio = 0.30f;   // clamped 0.0f..0.60f
+            public float RetreatHpPct = 0.25f;     // clamped 0.0f..0.50f
+            public int ScoutCount = 2;             // clamped 0..5
+            public bool AutoEngageMonsters = true;
+        }
+
+        private class HighValueObjective
+        {
+            public int Id;
+            public string Name;
+            public string Type; // "relic_altar" | "rich_vein"
+            public int X;
+            public int Y;
+            public string OwnerKingdom = "";
+            public string ContestingKingdom = "";
+            public int Progress = 0; // 0..100
+            public bool Completed = false;
+        }
+
+        private readonly Dictionary<string, KingdomPolicy> _kingdomPolicies = new Dictionary<string, KingdomPolicy>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<HighValueObjective> _objectives = new List<HighValueObjective>();
+        private readonly Dictionary<string, long> _avatars = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<string>> _oracles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+
+        // ==================== v2.3 Fog of War Overlay State ====================
+        private const int FogTexSize = 128;
+        private string _fogOverlayKingdom = "";
+        private Texture2D _fogTex;
+        private byte[] _exploredMask;
+        private readonly Dictionary<string, byte[]> _exploredMasks = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        private float _nextFogTexUpdate = 0f;
+        private static readonly HashSet<string> ThreatAssetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "dragon", "ufo", "crabzilla", "demon", "cold_one", "necromancer",
+            "cybercore", "greg", "bandit", "skeleton", "zombie"
+        };
+
+        private int _nextObjectiveId = 1;
+        private float _nextV2TickTime = 0f;
+        private readonly System.Random _rng = new System.Random();
 
         private Type _tConfig;
         private Type _tWorld;
@@ -40,6 +101,7 @@ namespace WorldBoxAIBridge
         private Type _tScrollWindow;
         private Type _tDBGetter;
         private Type _tWorldLogMsgExt;
+        private Type _tUnitProfession;
 
         private class WorkItem
         {
@@ -55,7 +117,7 @@ namespace WorldBoxAIBridge
             _cfgRunInBackground = Config.Bind("General", "RunInBackground", true, "Keep WorldBox simulating when the window is unfocused.");
             _listenPrefix = "http://127.0.0.1:" + _cfgPort.Value + "/";
 
-            Logger.LogInfo("[WorldBoxAIBridge] Initializing v1.1.0...");
+            Logger.LogInfo("[WorldBoxAIBridge] Initializing v2.3.0...");
             DontDestroyOnLoad(this.gameObject);
             this.gameObject.hideFlags = HideFlags.HideAndDontSave;
             if (_cfgRunInBackground.Value)
@@ -82,6 +144,7 @@ namespace WorldBoxAIBridge
             _tScrollWindow = Type.GetType("ScrollWindow, Assembly-CSharp");
             _tDBGetter = Type.GetType("db.DBGetter, Assembly-CSharp");
             _tWorldLogMsgExt = Type.GetType("WorldLogMessageExtensions, Assembly-CSharp");
+            _tUnitProfession = Type.GetType("UnitProfession, Assembly-CSharp");
 
             if (_tMapBox != null)
                 Logger.LogInfo("[WorldBoxAIBridge] Resolved Assembly-CSharp types OK.");
@@ -171,6 +234,34 @@ namespace WorldBoxAIBridge
                 finally
                 {
                     item.Done.Set();
+                }
+            }
+
+            // v2.0 periodic main-thread tick (every 1.5s, zero LLM tokens)
+            if (Time.unscaledTime >= _nextV2TickTime)
+            {
+                _nextV2TickTime = Time.unscaledTime + 1.5f;
+                try
+                {
+                    TickV2Systems();
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning("[WorldBoxAIBridge] TickV2Systems error: " + ex.Message);
+                }
+            }
+
+            // v2.3 fog overlay texture refresh (at most once per 1.0s).
+            if (!string.IsNullOrEmpty(_fogOverlayKingdom) && Time.unscaledTime >= _nextFogTexUpdate)
+            {
+                _nextFogTexUpdate = Time.unscaledTime + 1.0f;
+                try
+                {
+                    UpdateFogOverlayTexture();
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning("[WorldBoxAIBridge] Fog overlay error: " + ex.Message);
                 }
             }
         }
@@ -292,6 +383,32 @@ namespace WorldBoxAIBridge
             if (path == "/api/ui/close" && method == "POST")
                 return HandleCloseUI();
 
+            // ==================== v2.0 Endpoints ====================
+            if (path == "/api/policy" && method == "GET")
+                return HandleGetPolicies();
+            if (path == "/api/policy" && method == "POST")
+                return HandleSetPolicy(body);
+            if (path == "/api/fog_view" && method == "GET")
+            {
+                string kName = query["kingdom"] ?? "";
+                int radius = 180;
+                int.TryParse(query["radius"] ?? "180", out radius);
+                radius = Math.Max(40, Math.Min(600, radius));
+                return HandleFogView(kName, radius);
+            }
+            if (path == "/api/objectives" && method == "GET")
+                return HandleGetObjectives();
+            if (path == "/api/objectives" && method == "POST")
+                return HandleObjectivesAction(body);
+            if (path == "/api/avatar" && method == "GET")
+                return HandleGetAvatar(query["king_id"] ?? "", query["kingdom"] ?? "");
+            if (path == "/api/avatar" && method == "POST")
+                return HandleBindAvatar(body);
+            if (path == "/api/oracle" && method == "GET")
+                return HandleGetOracle(query["kingdom"] ?? "");
+            if (path == "/api/oracle" && method == "POST")
+                return HandlePostOracle(body);
+
             return new JObject(
                 new JProperty("ok", false),
                 new JProperty("error", "Unknown endpoint: " + method + " " + path)
@@ -402,6 +519,15 @@ namespace WorldBoxAIBridge
         private static double SafeDouble(object o) { return o == null ? 0.0 : Convert.ToDouble(o); }
         private static bool SafeBool(object o) { return o != null && Convert.ToBoolean(o); }
 
+        // WorldBox wildlife factions (dog, scorpion, crab, cow, etc.) are kingdoms too,
+        // but they must never be treated as civilizations by objectives or fog of war.
+        private bool IsCivilizedKingdom(object k)
+        {
+            if (k == null) return false;
+            if (!SafeBool(Call(k, "isCiv"))) return false;
+            return !string.Equals(SafeStr(GetMember(k, "name")), "neutral", StringComparison.OrdinalIgnoreCase);
+        }
+
         private object GetTile(object world, int x, int y)
         {
             int w = SafeInt(GetPropOrField(_tMapBox, null, "width"));
@@ -483,7 +609,7 @@ namespace WorldBoxAIBridge
             }
             return new JObject(
                 new JProperty("ok", true),
-                new JProperty("bridge_version", "1.1.0"),
+                new JProperty("bridge_version", "2.3.0"),
                 new JProperty("game", "WorldBox"),
                 new JProperty("version", SafeStr(GetPropOrField(_tConfig, null, "versionCodeText"))),
                 new JProperty("world_loaded", loaded),
@@ -941,6 +1067,11 @@ namespace WorldBoxAIBridge
             if (!IsMapReady(world)) return new JObject(new JProperty("ok", false), new JProperty("error", "Map not generated yet"));
 
             string dropId = body["drop"] != null ? body["drop"].Value<string>() : "blessing";
+            var dropsLib = GetPropOrField(_tAssetManager, null, "drops");
+            if (dropsLib != null && Call(dropsLib, "get", dropId) == null)
+            {
+                return new JObject(new JProperty("ok", false), new JProperty("error", "Unknown drop: " + dropId));
+            }
             int x = body["x"] != null ? body["x"].Value<int>() : SafeInt(GetPropOrField(_tMapBox, null, "width")) / 2;
             int y = body["y"] != null ? body["y"].Value<int>() : SafeInt(GetPropOrField(_tMapBox, null, "height")) / 2;
             int count = body["count"] != null ? Math.Max(1, Math.Min(100, body["count"].Value<int>())) : 10;
@@ -1217,13 +1348,53 @@ namespace WorldBoxAIBridge
             string powerId = body["power"] != null ? body["power"].Value<string>() : "";
             int x = body["x"] != null ? body["x"].Value<int>() : SafeInt(GetPropOrField(_tMapBox, null, "width")) / 2;
             int y = body["y"] != null ? body["y"].Value<int>() : SafeInt(GetPropOrField(_tMapBox, null, "height")) / 2;
-            var tile = GetTile(world, x, y);
-            InvokePowerById(world, powerId, tile);
+            int radius = body["radius"] != null ? Math.Max(0, Math.Min(30, body["radius"].Value<int>())) : 0;
+            if (radius == 0 && body["brush"] != null)
+            {
+                string brushStr = body["brush"].Value<string>() ?? "";
+                int idx = brushStr.LastIndexOf('_');
+                int parsed;
+                if (idx >= 0 && int.TryParse(brushStr.Substring(idx + 1), out parsed))
+                {
+                    radius = Math.Max(0, Math.Min(30, parsed));
+                }
+            }
+
+            int affected = 0;
+            if (radius <= 0)
+            {
+                var tile = GetTile(world, x, y);
+                if (tile != null)
+                {
+                    InvokePowerById(world, powerId, tile);
+                    affected = 1;
+                }
+            }
+            else
+            {
+                int r2 = radius * radius;
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    for (int dy = -radius; dy <= radius; dy++)
+                    {
+                        if (dx * dx + dy * dy > r2) continue;
+                        var t = GetTile(world, x + dx, y + dy);
+                        if (t != null)
+                        {
+                            InvokePowerById(world, powerId, t);
+                            affected++;
+                        }
+                    }
+                }
+            }
+
             return new JObject(
                 new JProperty("ok", true),
                 new JProperty("power", powerId),
                 new JProperty("x", x),
-                new JProperty("y", y)
+                new JProperty("y", y),
+                new JProperty("radius", radius),
+                new JProperty("affected_tiles", affected)
             );
         }
 
@@ -1235,6 +1406,1090 @@ namespace WorldBoxAIBridge
             }
             bool active = _tScrollWindow != null && SafeBool(CallStatic(_tScrollWindow, "isWindowActive"));
             return new JObject(new JProperty("ok", true), new JProperty("window_active", active));
+        }
+
+        // ==================== v2.0 Core Implementations ====================
+
+        private void TickV2Systems()
+        {
+            var world = GetWorld();
+            if (world == null || !IsMapReady(world)) return;
+            if (SafeBool(GetPropOrField(_tConfig, null, "paused"))) return;
+
+            TickKingdomPolicies(world);
+            TickObjectives(world);
+        }
+
+        private void TickKingdomPolicies(object world)
+        {
+            if (_kingdomPolicies.Count == 0) return;
+
+            var unitsObj = GetMember(world, "units");
+            if (!(unitsObj is IEnumerable)) return;
+
+            // Group living warriors by kingdom name, and collect living population plus draft candidates.
+            var warriorsByKingdom = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
+            var populationByKingdom = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var civiliansByKingdom = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var u in (IEnumerable)unitsObj)
+            {
+                if (u == null || !SafeBool(Call(u, "isAlive"))) continue;
+                var k = GetMember(u, "kingdom");
+                if (k == null) continue;
+                string kName = SafeStr(GetMember(k, "name"));
+                if (string.IsNullOrEmpty(kName) || !_kingdomPolicies.ContainsKey(kName)) continue;
+
+                int population;
+                populationByKingdom.TryGetValue(kName, out population);
+                populationByKingdom[kName] = population + 1;
+
+                bool isWarrior = SafeBool(Call(u, "isWarrior"));
+                if (isWarrior)
+                {
+                    List<object> list;
+                    if (!warriorsByKingdom.TryGetValue(kName, out list))
+                    {
+                        list = new List<object>();
+                        warriorsByKingdom[kName] = list;
+                    }
+                    list.Add(u);
+                    continue;
+                }
+
+                // Draft pool: adult commoners only. Kings and city leaders are never conscripted.
+                if (!SafeBool(Call(u, "isAdult"))) continue;
+                if (SafeBool(Call(u, "isKing"))) continue;
+                if (SafeBool(GetMember(u, "is_profession_leader"))) continue;
+
+                List<object> civs;
+                if (!civiliansByKingdom.TryGetValue(kName, out civs))
+                {
+                    civs = new List<object>();
+                    civiliansByKingdom[kName] = civs;
+                }
+                civs.Add(u);
+            }
+
+            foreach (var kv in _kingdomPolicies)
+            {
+                var pol = kv.Value;
+                if (pol.Policy == "DEVELOP") continue;
+
+                List<object> warriors;
+                if (!warriorsByKingdom.TryGetValue(pol.Kingdom, out warriors))
+                {
+                    warriors = new List<object>();
+                    warriorsByKingdom[pol.Kingdom] = warriors;
+                }
+
+                int population = 0;
+                populationByKingdom.TryGetValue(pol.Kingdom, out population);
+
+                List<object> civilians;
+                if (!civiliansByKingdom.TryGetValue(pol.Kingdom, out civilians))
+                    civilians = new List<object>();
+                if (civilians.Count > 1)
+                    civilians.Sort((a, b) => GetActorId(a).CompareTo(GetActorId(b)));
+
+                if (pol.Policy == "MOBILIZE")
+                {
+                    // v2.3 doctrine: draft until the warrior share reaches ConscriptRatio, up to 3 adults per tick.
+                    if (population >= 6 && (float)warriors.Count < (float)population * pol.ConscriptRatio)
+                        ConscriptCivilians(civilians, warriors, 3);
+                }
+                else if (pol.Policy == "SCOUT" && warriors.Count == 0)
+                {
+                    // Scouting must still work with zero soldiers: press up to ScoutCount civilians as scouts.
+                    if (pol.ScoutCount > 0)
+                        ConscriptCivilians(civilians, warriors, pol.ScoutCount);
+                }
+
+                if (warriors.Count == 0) continue;
+
+                // Sort deterministically by actor hash/id so squad splits remain stable
+                warriors.Sort((a, b) => GetActorId(a).CompareTo(GetActorId(b)));
+
+                // v2.3 doctrine: wounded warriors below RetreatHpPct are sent home to heal instead of attacking.
+                List<object> combatWarriors = warriors;
+                if (pol.RetreatHpPct > 0f)
+                {
+                    int homeX = 0, homeY = 0;
+                    bool homeResolved = false;
+                    var ready = new List<object>(warriors.Count);
+                    for (int i = 0; i < warriors.Count; i++)
+                    {
+                        object w = warriors[i];
+                        int hp = SafeInt(Call(w, "getHealth"));
+                        int maxHp = SafeInt(Call(w, "getMaxHealth"));
+                        if (maxHp > 0 && (float)hp / (float)maxHp < pol.RetreatHpPct)
+                        {
+                            if (!homeResolved)
+                            {
+                                ResolveKingdomCenter(world, pol.Kingdom, out homeX, out homeY);
+                                homeResolved = true;
+                            }
+                            var homeTile = GetTile(world, homeX, homeY);
+                            if (homeTile != null)
+                            {
+                                DriveSoldierToTile(world, w, homeTile, homeX, homeY);
+                                continue;
+                            }
+                        }
+                        ready.Add(w);
+                    }
+                    combatWarriors = ready;
+                }
+                if (combatWarriors.Count == 0) continue;
+
+                if (pol.Squads != null && pol.Squads.Count > 0)
+                {
+                    int total = combatWarriors.Count;
+                    int cursor = 0;
+                    for (int s = 0; s < pol.Squads.Count && cursor < total; s++)
+                    {
+                        var sq = pol.Squads[s];
+                        int count = (s == pol.Squads.Count - 1)
+                            ? (total - cursor)
+                            : Math.Max(1, (int)Math.Round(total * Math.Max(0.1f, Math.Min(1.0f, sq.Ratio))));
+                        int end = Math.Min(total, cursor + count);
+                        var targetTile = GetTile(world, sq.X, sq.Y);
+                        if (targetTile != null)
+                        {
+                            for (int i = cursor; i < end; i++)
+                                DriveSoldierToTile(world, combatWarriors[i], targetTile, sq.X, sq.Y);
+                        }
+                        cursor = end;
+                    }
+                }
+                else
+                {
+                    int tx = pol.TargetX;
+                    int ty = pol.TargetY;
+                    if ((tx <= 0 && ty <= 0) && !string.IsNullOrEmpty(pol.TargetKingdom))
+                    {
+                        ResolveKingdomCenter(world, pol.TargetKingdom, out tx, out ty);
+                    }
+                    if (pol.Policy == "DEFEND_HOME" || pol.Policy == "MOBILIZE")
+                    {
+                        ResolveKingdomCenter(world, pol.Kingdom, out tx, out ty);
+                    }
+
+                    var targetTile = GetTile(world, tx, ty);
+                    if (targetTile == null) continue;
+
+                    // v2.3 doctrine: SCOUT dispatches exactly ScoutCount scouts (0..5).
+                    int limit = combatWarriors.Count;
+                    if (pol.Policy == "SCOUT")
+                    {
+                        limit = Math.Min(combatWarriors.Count, Math.Max(0, pol.ScoutCount));
+                    }
+
+                    for (int i = 0; i < limit; i++)
+                        DriveSoldierToTile(world, combatWarriors[i], targetTile, tx, ty);
+                }
+            }
+        }
+
+        // Converts adult commoners into warriors via the real Actor.setProfession(UnitProfession, bool) API.
+        // Returns the number actually promoted, capped at maxCount.
+        private int ConscriptCivilians(List<object> civilians, List<object> warriors, int maxCount)
+        {
+            if (civilians == null || warriors == null || maxCount <= 0) return 0;
+            if (_tUnitProfession == null) return 0;
+
+            int added = 0;
+            for (int i = 0; i < civilians.Count && added < maxCount; i++)
+            {
+                object c = civilians[i];
+                if (c == null) continue;
+                try
+                {
+                    object warriorProfession = Enum.Parse(_tUnitProfession, "Warrior");
+                    Call(c, "setProfession", warriorProfession, true);
+                    warriors.Add(c);
+                    added++;
+                }
+                catch { }
+            }
+            if (added > 0)
+                Logger.LogInfo("[WorldBoxAIBridge] Conscripted " + added + " civilian(s) into warriors/scouts.");
+            return added;
+        }
+
+        private void DriveSoldierToTile(object world, object actor, object targetTile, int tx, int ty)
+        {
+            try
+            {
+                if (SafeBool(Call(actor, "isFighting"))) return;
+
+                var curTile = GetMember(actor, "current_tile");
+                if (curTile != null)
+                {
+                    int ax = SafeInt(GetMember(curTile, "x"));
+                    int ay = SafeInt(GetMember(curTile, "y"));
+                    int dx = ax - tx;
+                    int dy = ay - ty;
+                    if (dx * dx + dy * dy <= 144) return; // already within 12 tiles
+                }
+
+                // Invoke Actor.goTo(WorldTile, bool pPathOnWater, bool pWalkOnBlocks, bool pWalkOnLava, int pLimitPathfindingRegions)
+                Call(actor, "goTo", targetTile, true, false, false, 0);
+            }
+            catch { }
+        }
+
+        private long GetActorId(object actor)
+        {
+            if (actor == null) return 0L;
+            var data = GetMember(actor, "data");
+            if (data != null)
+            {
+                var idObj = GetMember(data, "id");
+                if (idObj is long) return (long)idObj;
+                if (idObj is int) return (int)idObj;
+            }
+            return actor.GetHashCode();
+        }
+
+        private void ResolveKingdomCenter(object world, string kingdomName, out int cx, out int cy)
+        {
+            cx = SafeInt(GetPropOrField(_tMapBox, null, "width")) / 2;
+            cy = SafeInt(GetPropOrField(_tMapBox, null, "height")) / 2;
+            var citiesObj = GetMember(world, "cities");
+            if (citiesObj is IEnumerable)
+            {
+                foreach (var c in (IEnumerable)citiesObj)
+                {
+                    if (c == null) continue;
+                    var k = GetMember(c, "kingdom");
+                    if (k != null && string.Equals(SafeStr(GetMember(k, "name")), kingdomName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var tile = GetMember(c, "getTile") ?? Call(c, "getTile", false);
+                        if (tile != null)
+                        {
+                            cx = SafeInt(GetMember(tile, "x"));
+                            cy = SafeInt(GetMember(tile, "y"));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void TickObjectives(object world)
+        {
+            if (_objectives.Count == 0) return;
+
+            var unitsObj = GetMember(world, "units");
+            if (!(unitsObj is IEnumerable)) return;
+
+            foreach (var obj in _objectives)
+            {
+                if (obj.Completed) continue;
+
+                var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                var nearbyWarriors = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var u in (IEnumerable)unitsObj)
+                {
+                    if (u == null || !SafeBool(Call(u, "isAlive"))) continue;
+                    var curTile = GetMember(u, "current_tile");
+                    if (curTile == null) continue;
+                    int ux = SafeInt(GetMember(curTile, "x"));
+                    int uy = SafeInt(GetMember(curTile, "y"));
+                    int dx = ux - obj.X;
+                    int dy = uy - obj.Y;
+                    if (dx * dx + dy * dy > 625) continue; // radius 25 tiles
+
+                    var k = GetMember(u, "kingdom");
+                    if (!IsCivilizedKingdom(k)) continue;
+                    string kName = SafeStr(GetMember(k, "name"));
+                    if (string.IsNullOrEmpty(kName)) continue;
+
+                    int c;
+                    counts.TryGetValue(kName, out c);
+                    counts[kName] = c + 1;
+
+                    List<object> wl;
+                    if (!nearbyWarriors.TryGetValue(kName, out wl))
+                    {
+                        wl = new List<object>();
+                        nearbyWarriors[kName] = wl;
+                    }
+                    wl.Add(u);
+                }
+
+                string topKingdom = "";
+                int topCount = 0;
+                int secondCount = 0;
+                foreach (var kv in counts)
+                {
+                    if (kv.Value > topCount)
+                    {
+                        secondCount = topCount;
+                        topCount = kv.Value;
+                        topKingdom = kv.Key;
+                    }
+                    else if (kv.Value > secondCount)
+                    {
+                        secondCount = kv.Value;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(topKingdom) && topCount > secondCount)
+                {
+                    if (string.Equals(obj.ContestingKingdom, topKingdom, StringComparison.OrdinalIgnoreCase))
+                        obj.Progress = Math.Min(100, obj.Progress + 12);
+                    else
+                    {
+                        obj.ContestingKingdom = topKingdom;
+                        obj.Progress = 12;
+                    }
+
+                    if (obj.Progress >= 100)
+                    {
+                        obj.Completed = true;
+                        obj.OwnerKingdom = topKingdom;
+                        // Grant local real reward: directly add "blessed" trait to capturing units on site (zero DropManager risk)
+                        try
+                        {
+                            List<object> winners;
+                            if (nearbyWarriors.TryGetValue(topKingdom, out winners))
+                            {
+                                for (int wi = 0; wi < winners.Count; wi++)
+                                {
+                                    Call(winners[wi], "addTrait", "blessed", false);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+
+        private JToken HandleGetPolicies()
+        {
+            var arr = new JArray();
+            foreach (var kv in _kingdomPolicies)
+            {
+                var p = kv.Value;
+                var sqArr = new JArray();
+                foreach (var s in p.Squads)
+                {
+                    sqArr.Add(new JObject(
+                        new JProperty("squad", s.Squad),
+                        new JProperty("ratio", s.Ratio),
+                        new JProperty("action", s.Action),
+                        new JProperty("x", s.X),
+                        new JProperty("y", s.Y)
+                    ));
+                }
+                arr.Add(new JObject(
+                    new JProperty("kingdom", p.Kingdom),
+                    new JProperty("policy", p.Policy),
+                    new JProperty("target_kingdom", p.TargetKingdom),
+                    new JProperty("target_x", p.TargetX),
+                    new JProperty("target_y", p.TargetY),
+                    new JProperty("squad_orders", sqArr),
+                    new JProperty("conscript_ratio", p.ConscriptRatio),
+                    new JProperty("retreat_hp_pct", p.RetreatHpPct),
+                    new JProperty("scout_count", p.ScoutCount),
+                    new JProperty("auto_engage_monsters", p.AutoEngageMonsters)
+                ));
+            }
+            return new JObject(new JProperty("ok", true), new JProperty("policies", arr));
+        }
+
+        private JToken HandleSetPolicy(JObject body)
+        {
+            string kingdom = body["kingdom"] != null ? body["kingdom"].Value<string>() : "";
+            string policy = body["policy"] != null ? body["policy"].Value<string>().ToUpperInvariant() : "DEVELOP";
+            if (string.IsNullOrEmpty(kingdom))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "Missing kingdom"));
+
+            float conscriptRatio = 0.30f;
+            if (body["conscript_ratio"] != null)
+            {
+                try { conscriptRatio = body["conscript_ratio"].Value<float>(); } catch { }
+            }
+            conscriptRatio = Math.Max(0f, Math.Min(0.60f, conscriptRatio));
+
+            float retreatHpPct = 0.25f;
+            if (body["retreat_hp_pct"] != null)
+            {
+                try { retreatHpPct = body["retreat_hp_pct"].Value<float>(); } catch { }
+            }
+            retreatHpPct = Math.Max(0f, Math.Min(0.50f, retreatHpPct));
+
+            int scoutCount = 2;
+            if (body["scout_count"] != null)
+            {
+                try { scoutCount = body["scout_count"].Value<int>(); } catch { }
+            }
+            scoutCount = Math.Max(0, Math.Min(5, scoutCount));
+
+            bool autoEngageMonsters = true;
+            if (body["auto_engage_monsters"] != null)
+            {
+                try { autoEngageMonsters = body["auto_engage_monsters"].Value<bool>(); } catch { }
+            }
+
+            var pol = new KingdomPolicy
+            {
+                Kingdom = kingdom,
+                Policy = policy,
+                TargetKingdom = body["target_kingdom"] != null ? body["target_kingdom"].Value<string>() : "",
+                TargetX = body["target_x"] != null ? body["target_x"].Value<int>() : 0,
+                TargetY = body["target_y"] != null ? body["target_y"].Value<int>() : 0,
+                ConscriptRatio = conscriptRatio,
+                RetreatHpPct = retreatHpPct,
+                ScoutCount = scoutCount,
+                AutoEngageMonsters = autoEngageMonsters
+            };
+
+            var squadsTok = body["squad_orders"] as JArray;
+            if (squadsTok != null)
+            {
+                int maxSq = Math.Min(3, squadsTok.Count);
+                for (int i = 0; i < maxSq; i++)
+                {
+                    var sqObj = squadsTok[i] as JObject;
+                    if (sqObj == null) continue;
+                    pol.Squads.Add(new SquadOrder
+                    {
+                        Squad = sqObj["squad"] != null ? sqObj["squad"].Value<string>() : ("squad_" + i),
+                        Ratio = sqObj["ratio"] != null ? sqObj["ratio"].Value<float>() : (1.0f / maxSq),
+                        Action = sqObj["action"] != null ? sqObj["action"].Value<string>() : "attack",
+                        X = sqObj["x"] != null ? sqObj["x"].Value<int>() : pol.TargetX,
+                        Y = sqObj["y"] != null ? sqObj["y"].Value<int>() : pol.TargetY
+                    });
+                }
+            }
+
+            _kingdomPolicies[kingdom] = pol;
+            return new JObject(
+                new JProperty("ok", true),
+                new JProperty("kingdom", kingdom),
+                new JProperty("policy", policy),
+                new JProperty("squad_count", pol.Squads.Count),
+                new JProperty("conscript_ratio", pol.ConscriptRatio),
+                new JProperty("retreat_hp_pct", pol.RetreatHpPct),
+                new JProperty("scout_count", pol.ScoutCount),
+                new JProperty("auto_engage_monsters", pol.AutoEngageMonsters)
+            );
+        }
+
+        private JToken HandleFogView(string kingdomName, int radius)
+        {
+            var world = GetWorld();
+            if (world == null || !IsMapReady(world))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "World not loaded"));
+            if (string.IsNullOrEmpty(kingdomName))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "Missing kingdom query param"));
+
+            int r2 = radius * radius;
+            var visionPoints = new List<int[]>();
+            int myPop = 0;
+            int myWarriors = 0;
+
+            var unitsObj = GetMember(world, "units");
+            var allAliveUnits = new List<object>();
+            if (unitsObj is IEnumerable)
+            {
+                foreach (var u in (IEnumerable)unitsObj)
+                {
+                    if (u == null || !SafeBool(Call(u, "isAlive"))) continue;
+                    var k = GetMember(u, "kingdom");
+                    if (!IsCivilizedKingdom(k)) continue;
+                    allAliveUnits.Add(u);
+                    if (string.Equals(SafeStr(GetMember(k, "name")), kingdomName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        myPop++;
+                        if (SafeBool(Call(u, "isWarrior"))) myWarriors++;
+                        var t = GetMember(u, "current_tile");
+                        if (t != null && (visionPoints.Count < 80 || SafeBool(Call(u, "isWarrior"))))
+                            visionPoints.Add(new int[] { SafeInt(GetMember(t, "x")), SafeInt(GetMember(t, "y")) });
+                    }
+                }
+            }
+
+            // Visible foreign cities & kingdoms
+            var visibleKingdoms = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
+            var citiesObj = GetMember(world, "cities");
+            if (citiesObj is IEnumerable)
+            {
+                foreach (var c in (IEnumerable)citiesObj)
+                {
+                    if (c == null) continue;
+                    var k = GetMember(c, "kingdom");
+                    if (!IsCivilizedKingdom(k)) continue;
+                    string kName = SafeStr(GetMember(k, "name"));
+                    if (string.IsNullOrEmpty(kName) || string.Equals(kName, kingdomName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    var tile = Call(c, "getTile", false);
+                    if (tile == null) continue;
+                    int cx = SafeInt(GetMember(tile, "x"));
+                    int cy = SafeInt(GetMember(tile, "y"));
+
+                    if (IsInVision(visionPoints, cx, cy, r2))
+                    {
+                        if (!visibleKingdoms.ContainsKey(kName))
+                        {
+                            visibleKingdoms[kName] = new JObject(
+                                new JProperty("name", kName),
+                                new JProperty("spotted_city_x", cx),
+                                new JProperty("spotted_city_y", cy),
+                                new JProperty("spotted_units", 0)
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Count spotted foreign units inside fog radius
+            foreach (var u in allAliveUnits)
+            {
+                var k = GetMember(u, "kingdom");
+                if (!IsCivilizedKingdom(k)) continue;
+                string kName = SafeStr(GetMember(k, "name"));
+                if (string.IsNullOrEmpty(kName) || string.Equals(kName, kingdomName, StringComparison.OrdinalIgnoreCase)) continue;
+                var t = GetMember(u, "current_tile");
+                if (t == null) continue;
+                int ux = SafeInt(GetMember(t, "x"));
+                int uy = SafeInt(GetMember(t, "y"));
+                if (IsInVision(visionPoints, ux, uy, r2))
+                {
+                    if (!visibleKingdoms.ContainsKey(kName))
+                    {
+                        visibleKingdoms[kName] = new JObject(
+                            new JProperty("name", kName),
+                            new JProperty("spotted_city_x", ux),
+                            new JProperty("spotted_city_y", uy),
+                            new JProperty("spotted_units", 0)
+                        );
+                    }
+                    visibleKingdoms[kName]["spotted_units"] = visibleKingdoms[kName]["spotted_units"].Value<int>() + 1;
+                }
+            }
+
+            // Visible high-value objectives
+            var visObjs = new JArray();
+            foreach (var obj in _objectives)
+            {
+                if (IsInVision(visionPoints, obj.X, obj.Y, r2))
+                {
+                    visObjs.Add(new JObject(
+                        new JProperty("id", obj.Id),
+                        new JProperty("name", obj.Name),
+                        new JProperty("type", obj.Type),
+                        new JProperty("x", obj.X),
+                        new JProperty("y", obj.Y),
+                        new JProperty("owner", obj.OwnerKingdom),
+                        new JProperty("contesting", obj.ContestingKingdom),
+                        new JProperty("progress", obj.Progress),
+                        new JProperty("completed", obj.Completed)
+                    ));
+                }
+            }
+
+            var visKArr = new JArray();
+            foreach (var kv in visibleKingdoms) visKArr.Add(kv.Value);
+
+            // v2.3 monster/boss threat detection: non-civilized living units inside vision radius.
+            var threatsArr = new JArray();
+            if (unitsObj is IEnumerable)
+            {
+                foreach (var u in (IEnumerable)unitsObj)
+                {
+                    if (threatsArr.Count >= 10) break;
+                    if (u == null || !SafeBool(Call(u, "isAlive"))) continue;
+                    var uk = GetMember(u, "kingdom");
+                    if (IsCivilizedKingdom(uk)) continue;
+                    string assetId = SafeStr(GetMember(GetMember(u, "asset"), "id"));
+                    if (string.IsNullOrEmpty(assetId) || !ThreatAssetIds.Contains(assetId)) continue;
+                    var ut = GetMember(u, "current_tile");
+                    if (ut == null) continue;
+                    int ux = SafeInt(GetMember(ut, "x"));
+                    int uy = SafeInt(GetMember(ut, "y"));
+                    if (!IsInVision(visionPoints, ux, uy, r2)) continue;
+                    threatsArr.Add(new JObject(
+                        new JProperty("type", assetId),
+                        new JProperty("x", ux),
+                        new JProperty("y", uy)
+                    ));
+                }
+            }
+
+            return new JObject(
+                new JProperty("ok", true),
+                new JProperty("kingdom", kingdomName),
+                new JProperty("radius", radius),
+                new JProperty("my_pop", myPop),
+                new JProperty("my_warriors", myWarriors),
+                new JProperty("visible_kingdoms", visKArr),
+                new JProperty("visible_objectives", visObjs),
+                new JProperty("visible_threats", threatsArr)
+            );
+        }
+
+        private static bool IsInVision(List<int[]> points, int x, int y, int r2)
+        {
+            for (int i = 0; i < points.Count; i++)
+            {
+                int dx = points[i][0] - x;
+                int dy = points[i][1] - y;
+                if (dx * dx + dy * dy <= r2) return true;
+            }
+            return false;
+        }
+
+        private JToken HandlePostOracle(JObject body)
+        {
+            string kingdom = body["kingdom"] != null ? body["kingdom"].Value<string>() : "";
+            string message = body["message"] != null ? body["message"].Value<string>() : "";
+            if (string.IsNullOrEmpty(kingdom) || string.IsNullOrEmpty(message))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "Missing kingdom or message"));
+
+            List<string> messages;
+            if (!_oracles.TryGetValue(kingdom, out messages))
+            {
+                messages = new List<string>();
+                _oracles[kingdom] = messages;
+            }
+            messages.Add(message);
+            return new JObject(
+                new JProperty("ok", true),
+                new JProperty("kingdom", kingdom),
+                new JProperty("queued", messages.Count)
+            );
+        }
+
+        private JToken HandleGetOracle(string kingdom)
+        {
+            if (string.IsNullOrEmpty(kingdom))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "Missing kingdom query param"));
+
+            var arr = new JArray();
+            List<string> messages;
+            if (_oracles.TryGetValue(kingdom, out messages))
+            {
+                for (int i = 0; i < messages.Count; i++)
+                    arr.Add(messages[i]);
+                _oracles.Remove(kingdom);
+            }
+            return new JObject(
+                new JProperty("ok", true),
+                new JProperty("messages", arr)
+            );
+        }
+
+        private JToken HandleGetObjectives()
+        {
+            var arr = new JArray();
+            foreach (var obj in _objectives)
+            {
+                arr.Add(new JObject(
+                    new JProperty("id", obj.Id),
+                    new JProperty("name", obj.Name),
+                    new JProperty("type", obj.Type),
+                    new JProperty("x", obj.X),
+                    new JProperty("y", obj.Y),
+                    new JProperty("owner", obj.OwnerKingdom),
+                    new JProperty("contesting", obj.ContestingKingdom),
+                    new JProperty("progress", obj.Progress),
+                    new JProperty("completed", obj.Completed)
+                ));
+            }
+            return new JObject(new JProperty("ok", true), new JProperty("objectives", arr));
+        }
+
+        private JToken HandleObjectivesAction(JObject body)
+        {
+            var world = GetWorld();
+            if (world == null || !IsMapReady(world))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "World not loaded"));
+
+            string action = body["action"] != null ? body["action"].Value<string>().ToLowerInvariant() : "spawn";
+            if (action == "clear")
+            {
+                _objectives.Clear();
+                return new JObject(new JProperty("ok", true), new JProperty("cleared", true));
+            }
+
+            int w = SafeInt(GetPropOrField(_tMapBox, null, "width"));
+            int h = SafeInt(GetPropOrField(_tMapBox, null, "height"));
+            int x = body["x"] != null ? body["x"].Value<int>() : -1;
+            int y = body["y"] != null ? body["y"].Value<int>() : -1;
+
+            // Find random land tile if x/y not specified
+            if (x < 0 || y < 0)
+            {
+                for (int tries = 0; tries < 60; tries++)
+                {
+                    int rx = _rng.Next(20, Math.Max(21, w - 20));
+                    int ry = _rng.Next(20, Math.Max(21, h - 20));
+                    var tile = GetTile(world, rx, ry);
+                    if (tile != null)
+                    {
+                        var tt = GetMember(tile, "Type");
+                        bool isLiquid = tt != null && SafeBool(GetMember(tt, "liquid"));
+                        if (!isLiquid)
+                        {
+                            x = rx;
+                            y = ry;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (x < 0 || y < 0) { x = w / 2; y = h / 2; }
+
+            var obj = new HighValueObjective
+            {
+                Id = _nextObjectiveId++,
+                Name = body["name"] != null ? body["name"].Value<string>() : ("远古圣物 #" + (_nextObjectiveId - 1)),
+                Type = body["type"] != null ? body["type"].Value<string>() : "relic_altar",
+                X = x,
+                Y = y
+            };
+            _objectives.Add(obj);
+
+            return new JObject(
+                new JProperty("ok", true),
+                new JProperty("id", obj.Id),
+                new JProperty("name", obj.Name),
+                new JProperty("x", obj.X),
+                new JProperty("y", obj.Y)
+            );
+        }
+
+        private JToken HandleBindAvatar(JObject body)
+        {
+            var world = GetWorld();
+            if (world == null || !IsMapReady(world))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "World not loaded"));
+
+            string kingId = body["king_id"] != null ? body["king_id"].Value<string>() : "";
+            string kingdomName = body["kingdom"] != null ? body["kingdom"].Value<string>() : "";
+            if (string.IsNullOrEmpty(kingId) || string.IsNullOrEmpty(kingdomName))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "Missing king_id or kingdom"));
+
+            object chosen = null;
+            var kingdomsObj = GetMember(world, "kingdoms");
+            if (kingdomsObj is IEnumerable)
+            {
+                foreach (var k in (IEnumerable)kingdomsObj)
+                {
+                    if (k != null && string.Equals(SafeStr(GetMember(k, "name")), kingdomName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var kingActor = GetMember(k, "king");
+                        if (kingActor != null && SafeBool(Call(kingActor, "isAlive")))
+                            chosen = kingActor;
+                        break;
+                    }
+                }
+            }
+
+            // Fallback: pick any living unit in that kingdom
+            if (chosen == null)
+            {
+                var unitsObj = GetMember(world, "units");
+                if (unitsObj is IEnumerable)
+                {
+                    foreach (var u in (IEnumerable)unitsObj)
+                    {
+                        if (u == null || !SafeBool(Call(u, "isAlive"))) continue;
+                        var k = GetMember(u, "kingdom");
+                        if (k != null && string.Equals(SafeStr(GetMember(k, "name")), kingdomName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            chosen = u;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (chosen == null)
+                return new JObject(new JProperty("ok", false), new JProperty("error", "No living unit found in kingdom " + kingdomName));
+
+            long aid = GetActorId(chosen);
+            _avatars[kingId] = aid;
+            return BuildAvatarStatus(kingId, aid, chosen);
+        }
+
+        private JToken HandleGetAvatar(string kingId, string kingdomName)
+        {
+            var world = GetWorld();
+            if (world == null || !IsMapReady(world))
+                return new JObject(new JProperty("ok", false), new JProperty("error", "World not loaded"));
+
+            long aid;
+            if (!_avatars.TryGetValue(kingId, out aid))
+            {
+                return new JObject(
+                    new JProperty("ok", true),
+                    new JProperty("king_id", kingId),
+                    new JProperty("bound", false),
+                    new JProperty("alive", false)
+                );
+            }
+
+            var unitsObj = GetMember(world, "units");
+            if (unitsObj is IEnumerable)
+            {
+                foreach (var u in (IEnumerable)unitsObj)
+                {
+                    if (u != null && GetActorId(u) == aid && SafeBool(Call(u, "isAlive")))
+                        return BuildAvatarStatus(kingId, aid, u);
+                }
+            }
+
+            return new JObject(
+                new JProperty("ok", true),
+                new JProperty("king_id", kingId),
+                new JProperty("bound", true),
+                new JProperty("actor_id", aid),
+                new JProperty("alive", false)
+            );
+        }
+
+        private JToken BuildAvatarStatus(string kingId, long aid, object actor)
+        {
+            int ax = 0, ay = 0;
+            var t = GetMember(actor, "current_tile");
+            if (t != null)
+            {
+                ax = SafeInt(GetMember(t, "x"));
+                ay = SafeInt(GetMember(t, "y"));
+            }
+            var data = GetMember(actor, "data");
+            string name = data != null ? SafeStr(GetMember(data, "name")) : "Unknown";
+            int kills = data != null ? SafeInt(GetMember(data, "kills")) : 0;
+            int hp = SafeInt(Call(actor, "getHealth"));
+            return new JObject(
+                new JProperty("ok", true),
+                new JProperty("king_id", kingId),
+                new JProperty("bound", true),
+                new JProperty("actor_id", aid),
+                new JProperty("alive", true),
+                new JProperty("name", name),
+                new JProperty("hp", hp),
+                new JProperty("kills", kills),
+                new JProperty("x", ax),
+                new JProperty("y", ay)
+            );
+        }
+
+        private void UpdateFogOverlayTexture()
+        {
+            if (string.IsNullOrEmpty(_fogOverlayKingdom)) return;
+            var world = GetWorld();
+            if (world == null || !IsMapReady(world)) return;
+
+            int mapW = SafeInt(GetPropOrField(_tMapBox, null, "width"));
+            int mapH = SafeInt(GetPropOrField(_tMapBox, null, "height"));
+            if (mapW <= 0 || mapH <= 0) return;
+
+            if (_fogTex == null)
+            {
+                _fogTex = new Texture2D(FogTexSize, FogTexSize, TextureFormat.RGBA32, false);
+                _fogTex.filterMode = FilterMode.Bilinear;
+                _fogTex.wrapMode = TextureWrapMode.Clamp;
+            }
+
+            if (!_exploredMasks.TryGetValue(_fogOverlayKingdom, out _exploredMask) ||
+                _exploredMask == null || _exploredMask.Length != FogTexSize * FogTexSize)
+            {
+                _exploredMask = new byte[FogTexSize * FogTexSize];
+                _exploredMasks[_fogOverlayKingdom] = _exploredMask;
+            }
+
+            // Vision radius matches the Python king's fog query formula (15% of map width, 32..120).
+            int visionRadius = Math.Max(32, Math.Min(120, (int)(mapW * 0.15f)));
+            int rx = Math.Max(1, (int)Math.Ceiling((double)visionRadius * FogTexSize / mapW));
+            int ry = Math.Max(1, (int)Math.Ceiling((double)visionRadius * FogTexSize / mapH));
+
+            var current = new byte[FogTexSize * FogTexSize];
+            var seenCenters = new HashSet<int>();
+
+            var unitsObj = GetMember(world, "units");
+            if (unitsObj is IEnumerable)
+            {
+                foreach (var u in (IEnumerable)unitsObj)
+                {
+                    if (u == null || !SafeBool(Call(u, "isAlive"))) continue;
+                    var k = GetMember(u, "kingdom");
+                    if (!string.Equals(SafeStr(GetMember(k, "name")), _fogOverlayKingdom, StringComparison.OrdinalIgnoreCase)) continue;
+                    var t = GetMember(u, "current_tile");
+                    if (t == null) continue;
+                    MarkVisionCenter(current, seenCenters,
+                        SafeInt(GetMember(t, "x")), SafeInt(GetMember(t, "y")),
+                        mapW, mapH, rx, ry);
+                }
+            }
+
+            var citiesObj = GetMember(world, "cities");
+            if (citiesObj is IEnumerable)
+            {
+                foreach (var c in (IEnumerable)citiesObj)
+                {
+                    if (c == null) continue;
+                    var k = GetMember(c, "kingdom");
+                    if (!string.Equals(SafeStr(GetMember(k, "name")), _fogOverlayKingdom, StringComparison.OrdinalIgnoreCase)) continue;
+                    var t = Call(c, "getTile", false);
+                    if (t == null) continue;
+                    MarkVisionCenter(current, seenCenters,
+                        SafeInt(GetMember(t, "x")), SafeInt(GetMember(t, "y")),
+                        mapW, mapH, rx, ry);
+                }
+            }
+
+            var pixels = new Color32[FogTexSize * FogTexSize];
+            for (int y = 0; y < FogTexSize; y++)
+            {
+                for (int x = 0; x < FogTexSize; x++)
+                {
+                    int idx = y * FogTexSize + x;
+                    byte alpha;
+                    if (current[idx] != 0) alpha = 0;             // currently in vision: fully clear
+                    else if (_exploredMask[idx] != 0) alpha = 115; // explored but stale: 0.45
+                    else alpha = 209;                              // unexplored: 0.82
+                    pixels[idx] = new Color32(0, 0, 0, alpha);
+                }
+            }
+
+            _fogTex.SetPixels32(pixels);
+            _fogTex.Apply(false, false);
+        }
+
+        private void MarkVisionCenter(byte[] current, HashSet<int> seenCenters, int wx, int wy,
+            int mapW, int mapH, int rx, int ry)
+        {
+            int cx = (int)((long)wx * FogTexSize / mapW);
+            int cy = (int)((long)wy * FogTexSize / mapH);
+            if (cx < 0) cx = 0;
+            if (cx >= FogTexSize) cx = FogTexSize - 1;
+            if (cy < 0) cy = 0;
+            if (cy >= FogTexSize) cy = FogTexSize - 1;
+
+            int key = cy * FogTexSize + cx;
+            if (!seenCenters.Add(key)) return;
+
+            int x0 = Math.Max(0, cx - rx);
+            int x1 = Math.Min(FogTexSize - 1, cx + rx);
+            int y0 = Math.Max(0, cy - ry);
+            int y1 = Math.Min(FogTexSize - 1, cy + ry);
+            long rx2 = (long)rx * rx;
+            long ry2 = (long)ry * ry;
+            long denom = rx2 * ry2;
+
+            for (int py = y0; py <= y1; py++)
+            {
+                int dy = py - cy;
+                long dyTerm = (long)dy * dy * rx2;
+                int row = py * FogTexSize;
+                for (int px = x0; px <= x1; px++)
+                {
+                    int dx = px - cx;
+                    if ((long)dx * dx * ry2 + dyTerm > denom) continue;
+                    int idx = row + px;
+                    current[idx] = 1;
+                    if (_exploredMask != null) _exploredMask[idx] = 1;
+                }
+            }
+        }
+
+        // Draws a pure texture overlay: GUI.DrawTexture never consumes mouse events, so map clicks pass through.
+        private void DrawFogOverlay()
+        {
+            if (string.IsNullOrEmpty(_fogOverlayKingdom) || _fogTex == null) return;
+            var cam = Camera.main;
+            if (cam == null) return;
+
+            int mapW = _tMapBox != null ? SafeInt(GetPropOrField(_tMapBox, null, "width")) : 0;
+            int mapH = _tMapBox != null ? SafeInt(GetPropOrField(_tMapBox, null, "height")) : 0;
+            if (mapW <= 0 || mapH <= 0) return;
+
+            Vector3 p0 = cam.WorldToScreenPoint(new Vector3(0f, 0f, 0f));
+            Vector3 p1 = cam.WorldToScreenPoint(new Vector3((float)mapW, (float)mapH, 0f));
+            if (p0.z <= 0f || p1.z <= 0f) return;
+
+            float x0 = p0.x;
+            float y0 = (float)Screen.height - p0.y;
+            float x1 = p1.x;
+            float y1 = (float)Screen.height - p1.y;
+            float left = Mathf.Min(x0, x1);
+            float top = Mathf.Min(y0, y1);
+            float w = Mathf.Abs(x1 - x0);
+            float h = Mathf.Abs(y1 - y0);
+            if (w < 1f || h < 1f) return;
+
+            var rect = new Rect(left, top, w, h);
+            GUI.color = Color.white;
+            GUI.DrawTexture(rect, _fogTex, ScaleMode.StretchToFill, true);
+        }
+
+        private void DrawFogToolbar()
+        {
+            float x = 12f;
+            float y = 80f;
+            bool fullView = string.IsNullOrEmpty(_fogOverlayKingdom);
+
+            if (GUI.Button(new Rect(x, y, 92f, 22f), fullView ? "● 上帝全图" : "上帝全图"))
+                _fogOverlayKingdom = "";
+            x += 96f;
+
+            foreach (var kv in _kingdomPolicies)
+            {
+                string name = kv.Key;
+                bool active = string.Equals(_fogOverlayKingdom, name, StringComparison.OrdinalIgnoreCase);
+                var content = new GUIContent(active ? ("● " + name) : name);
+                float bw = Math.Max(70f, GUI.skin.button.CalcSize(content).x + 14f);
+                if (x + bw > Screen.width - 8f)
+                {
+                    x = 12f;
+                    y += 25f;
+                }
+                if (GUI.Button(new Rect(x, y, bw, 22f), content))
+                {
+                    _fogOverlayKingdom = active ? "" : name;
+                    _nextFogTexUpdate = 0f; // refresh immediately on next Update
+                }
+                x += bw + 4f;
+            }
+        }
+
+        private void OnGUI()
+        {
+            GUI.depth = -100;
+
+            DrawFogOverlay();
+            DrawFogToolbar();
+
+            if (_objectives.Count == 0) return;
+            var cam = Camera.main;
+            if (cam == null) return;
+
+            for (int i = 0; i < _objectives.Count; i++)
+            {
+                var obj = _objectives[i];
+                var screenPos = cam.WorldToScreenPoint(new Vector3(obj.X, obj.Y, 0f));
+                if (screenPos.z < 0f) continue;
+
+                float sx = screenPos.x;
+                float sy = Screen.height - screenPos.y;
+                if (sx < -100 || sx > Screen.width + 100 || sy < -50 || sy > Screen.height + 50) continue;
+
+                string label = obj.Completed
+                    ? ("[已占领] " + obj.Name + " (" + obj.OwnerKingdom + ")")
+                    : ("★ " + obj.Name + " [" + obj.Progress + "%" + (string.IsNullOrEmpty(obj.ContestingKingdom) ? "" : (" " + obj.ContestingKingdom)) + "]");
+
+                var rect = new Rect(sx - 95f, sy - 28f, 190f, 24f);
+                GUI.color = obj.Completed ? new Color(0.2f, 0.8f, 0.3f, 0.9f) : new Color(1f, 0.85f, 0.2f, 0.95f);
+                GUI.Box(rect, label);
+                GUI.color = Color.white;
+            }
         }
     }
 }
